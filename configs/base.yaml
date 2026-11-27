@@ -68,6 +68,9 @@ model:
     grad_probe_every: 200           # every N steps (rank 0) log the accent gradient's share next to CTC's on one
                                     # encoder block, and their cosine; 0 = off
     grad_probe_block: -1            # which block to probe (-1 = last)
+    conditioning: none              # none = auxiliary classifier only (E01) | film = mid-encoder FiLM conditioning
+    cond_layer: 5                   # block index whose output (and blocks 0..cond_layer) feeds the dialect extractor
+    cond_layers: [5, 6, 7, 8, 9, 10] # blocks whose outputs are modulated by FiLM (multi-layer FiLM before blocks 6..11)
   # E02/E03: word-level alignment of encoder frames (CIF) to FROZEN PhoBERT word vectors. Training only: inference uses
   # the encoder + CTC head exactly like E00. Needs data.align_cache.
   align:

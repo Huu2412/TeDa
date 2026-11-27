@@ -224,6 +224,7 @@ class Trainer:
         self.raw.train()
         win_loss, win_n, win_gn, nonfinite = 0.0, 0, 0.0, 0
         win_acc_loss, win_acc_acc = 0.0, 0.0
+        win_film_g, win_film_b, win_film_n = 0.0, 0.0, 0
         win_al = dict.fromkeys(("align", "qty", "cos", "top1", "n"), 0.0)
         log_every = int(self.tc.get("log_every", 50))
         save_every = int(self.tc.get("save_every_steps", 500))
@@ -272,6 +273,10 @@ class Trainer:
                 if "loss_accent" in out:
                     win_acc_loss += float(out["loss_accent"])
                     win_acc_acc += float(out["accent_acc"])
+                if "film_gamma" in out:
+                    win_film_g += float(out["film_gamma"])
+                    win_film_b += float(out["film_beta"])
+                    win_film_n += 1
                 if "loss_align" in out:
                     win_al["align"] += float(out["loss_align"])
                     win_al["qty"] += float(out["loss_qty"])
@@ -298,6 +303,8 @@ class Trainer:
                     host_gib = _host_ram_gib()
                     sys_gib = _sys_ram_gib()
                     acc_str = f" | acc_loss {win_acc_loss/win_n:.3f} acc {100*win_acc_acc/win_n:.1f}%" if win_acc_loss > 0 else ""
+                    if win_film_n > 0:
+                        acc_str += f" film |g|={win_film_g/win_film_n:.4f} |b|={win_film_b/win_film_n:.4f}"
                     log.info("ep %d step %d/%d | ctc %.3f%s | lr %.2e | gnorm %.2f | gpu %.1f GiB | host %.1f GiB | sys %.1f GiB | nonfinite %d | %.0f min",
                              epoch, self.step, self.total_steps, avg, acc_str, self.sched.get_last_lr()[0], win_gn / log_every,
                              gpu_gib, host_gib, sys_gib, nonfinite, (time.time() - t0) / 60)
@@ -312,11 +319,15 @@ class Trainer:
                     if win_acc_loss > 0:
                         metrics_kwargs["loss_accent"] = win_acc_loss / win_n
                         metrics_kwargs["accent_acc"] = win_acc_acc / win_n
+                    if win_film_n > 0:
+                        metrics_kwargs["film_gamma"] = win_film_g / win_film_n
+                        metrics_kwargs["film_beta"] = win_film_b / win_film_n
                     self.metrics.write(kind="train", step=self.step, epoch=epoch, loss_ctc=avg,
                                        lr=self.sched.get_last_lr()[0], grad_norm=win_gn / log_every,
                                        peak_gpu_gib=gpu_gib, host_gib=host_gib, sys_gib=sys_gib, **metrics_kwargs)
                     win_loss, win_n, win_gn = 0.0, 0, 0.0
                     win_acc_loss, win_acc_acc = 0.0, 0.0
+                    win_film_g, win_film_b, win_film_n = 0.0, 0.0, 0
                     win_al = dict.fromkeys(("align", "qty", "cos", "top1", "n"), 0.0)
                     _malloc_trim()
                 sys_gib = _sys_ram_gib()
@@ -386,7 +397,7 @@ class Trainer:
             ac = summary["accent"]
             log.info("VALID accent | acc %.4f macro-F1 %.4f | recall %s", ac["accuracy"], ac["macro_f1"],
                      " ".join(f"{k}={v:.3f}" for k, v in ac["recall"].items()))
-            acc_fields = {"accent_acc": ac["accuracy"], "accent_macro_f1": ac["macro_f1"]}
+            acc_fields.update({"accent_acc": ac["accuracy"], "accent_macro_f1": ac["macro_f1"]})
             w = self.raw.accent.layer_weights()
             if w is not None:
                 log.info("accent layer weights (blocks 0..%d): %s", len(w) - 1, " ".join(f"{x:.3f}" for x in w.tolist()))

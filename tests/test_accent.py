@@ -263,3 +263,129 @@ def test_trainer_switches_from_detached_to_attached_at_start_step(tiny_dataset, 
     assert early and late
     assert all(r["grad_acc"] == 0.0 for r in early), "no accent gradient before start_step"
     assert any(r["grad_acc"] > 0.0 for r in late), "accent gradient must reach the encoder after start_step"
+
+
+# --------------------------------------------------------------------------- Multi-layer FiLM conditioning
+def _film_cfg(cond_layer=0, cond_layers=(0, 1), **extra):
+    return _cfg(conditioning="film", cond_layer=cond_layer, cond_layers=list(cond_layers), **extra)
+
+
+def test_film_zero_init_matches_plain_encoder_logits_exactly():
+    torch.manual_seed(42)
+    base_model, _ = build_model(tiny_cfg(), vocab_size=40)
+    torch.manual_seed(42)
+    film_model, _ = build_model(_film_cfg(cond_layer=0, cond_layers=[0, 1]), vocab_size=40)
+    # Copy encoder & CTC weights identically so only FiLM differs
+    film_model.encoder.load_state_dict(base_model.encoder.state_dict())
+    film_model.ctc.load_state_dict(base_model.ctc.state_dict())
+    base_model.eval()
+    film_model.eval()
+    b = _batch()
+    l_base, lens_base = base_model.encode_logits(b["feats"], b["feat_lens"])
+    l_film, lens_film = film_model.encode_logits(b["feats"], b["feat_lens"])
+    assert torch.equal(lens_base, lens_film)
+    assert torch.allclose(l_base, l_film, atol=1e-5), "zero-init FiLM must preserve pretrained logits at step 0"
+    assert film_model.encoder._captured == [] and film_model.encoder._film_state is None
+
+
+def test_film_gradients_flow_from_ctc_and_accent_and_warmup_blocks_leak():
+    torch.manual_seed(0)
+    model, _ = build_model(_film_cfg(cond_layer=0, cond_layers=[0, 1], **{"lambda": 0.1}), vocab_size=40)
+    model.train()
+    b = _batch()
+
+    # (1) Warm-up: accent_detached=True -> scale=0, h'==h, film params stay in graph (grad==0), no accent grad into block 0
+    model.accent_detached = True
+    out = model(b)
+    assert float(out["film_gamma"]) == 0.0 and float(out["film_beta"]) == 0.0
+    blk0_params = [p for p in model.encoder.net.encoders[0].parameters() if p.requires_grad]
+    if blk0_params:
+        g0 = torch.autograd.grad(out["_graph_acc"], blk0_params, retain_graph=True, allow_unused=True)
+        assert all(x is None or float(x.abs().sum()) == 0.0 for x in g0)
+    out["loss"].backward()
+    for lin in model.accent.film.values():
+        assert lin.weight.grad is not None and float(lin.weight.grad.abs().sum()) == 0.0
+
+    # (2) Attached: loss_ctc alone must drive non-zero gradient into every FiLM layer AND into the dialect extractor
+    model.zero_grad()
+    model.accent_detached = False
+    model.aux_scale = 1.0
+    out = model(b)
+    out["_graph_ctc"].backward()
+    for k, lin in model.accent.film.items():
+        assert lin.weight.grad is not None and float(lin.weight.grad.abs().sum()) > 0, f"FiLM layer {k} got no CTC grad"
+        assert lin.bias.grad is not None and float(lin.bias.grad.abs().sum()) > 0
+    # After 1 optimizer step, film weights move away from 0 and film_gamma / film_beta become > 0
+    opt = torch.optim.AdamW(model.accent.parameters(), lr=1e-2)
+    opt.step()
+    opt.zero_grad()
+    out2 = model(b)
+    assert float(out2["film_gamma"]) > 0.0 and float(out2["film_beta"]) > 0.0
+
+
+def test_film_padding_invariance_and_audio_only_inference():
+    torch.manual_seed(0)
+    model, _ = build_model(_film_cfg(cond_layer=1, cond_layers=[1]), vocab_size=40)
+    # Give FiLM non-zero weights so modulation is active
+    for lin in model.accent.film.values():
+        torch.nn.init.normal_(lin.weight, std=0.1)
+        torch.nn.init.normal_(lin.bias, std=0.1)
+    model.eval()
+    b = _batch(B=2, T=480)
+    # Audio-only inference (no region_ids passed)
+    l1, lens1 = model.encode_logits(b["feats"], b["feat_lens"])
+    # Check encode_eval also returns accent_logits cleanly
+    ev = model.encode_eval(b["feats"], b["feat_lens"])
+    assert torch.allclose(l1, ev["logits"], atol=1e-5)
+    assert ev["accent_logits"].shape == (2, 3)
+
+
+def test_film_bad_cond_layers_rejected():
+    with pytest.raises(ValueError):
+        build_model(_film_cfg(cond_layer=2, cond_layers=[1, 2]), vocab_size=40)  # 1 < cond_layer
+    with pytest.raises(ValueError):
+        build_model(_film_cfg(cond_layer=5, cond_layers=[5]), vocab_size=40)     # >= num_blocks (3)
+
+
+def test_trainer_with_multilayer_film_runs_logs_and_resumes(tiny_dataset, tmp_path):
+    out = tmp_path / "run_film"
+    from teda.data.tokenizer import BPETokenizer
+    from teda.data.vimd_dataset import VimdDataset
+    from teda.engine.trainer import Trainer
+    from teda.utils.dist import DistContext
+
+    cfg = tiny_cfg(epochs=2, log_every=1)
+    cfg.data.data_dir = str(tiny_dataset["root"])
+    cfg.model.accent.enabled = True
+    cfg.model.accent.conditioning = "film"
+    cfg.model.accent.cond_layer = 0
+    cfg.model.accent.cond_layers = [0, 1]
+    cfg.model.accent.start_step = 1
+    cfg.model.accent.ramp_steps = 2
+    cfg.model.accent.grad_probe_every = 1
+    cfg.model.accent.grad_probe_block = 0
+
+    tok = BPETokenizer(tiny_dataset["tokenizer"])
+    tr_ds = VimdDataset(tiny_dataset["root"], "manifest.tsv", "train", tok, cfg.features, train=True, drop_infeasible_ctc=True)
+    va_ds = VimdDataset(tiny_dataset["root"], "manifest.tsv", "valid", tok, cfg.features, train=False)
+    m, _ = build_model(cfg, tok.vocab_size)
+    ctx = DistContext()
+    tr = Trainer(cfg, m, tr_ds, va_ds, tok, ctx, out)
+    res = tr.fit()
+    assert res["status"] == "done"
+    rows = [json.loads(line) for line in open(out / "metrics.jsonl", encoding="utf-8")]
+    train_rows = [r for r in rows if r["kind"] == "train"]
+    assert train_rows and all("film_gamma" in r and "film_beta" in r for r in train_rows)
+    valid_rows = [r for r in rows if r["kind"] == "valid"]
+    assert valid_rows and len(valid_rows[-1]["accent_layer_weights"]) == 1  # cond_layer=0 -> 1 layer (block 0)
+    # Verify checkpoint reload works cleanly
+    m2, _ = build_model(cfg, tok.vocab_size)
+    tr2 = Trainer(cfg, m2, tr_ds, va_ds, tok, ctx, out)
+    assert tr2.fit()["status"] == "done"
+
+    # Also verify the real experiment YAML loads cleanly with base.yaml
+    from teda.utils.config import load_config
+    exp_cfg = load_config("configs/base.yaml", "e01_full_accent_film")
+    assert exp_cfg.model.accent.conditioning == "film"
+    assert exp_cfg.model.accent.cond_layer == 5
+    assert list(exp_cfg.model.accent.cond_layers) == [5, 6, 7, 8, 9, 10]

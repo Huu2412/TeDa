@@ -126,6 +126,8 @@ class SpeechEncoder(nn.Module):
         self._captured: List[torch.Tensor] = []
         self._capture = False
         self._hooks: List = []
+        self._film_hooks: List = []
+        self._film_state: Optional[Dict] = None
 
     def enable_layer_capture(self) -> None:
         """Keep each conformer block's output of the latest forward pass (read with pop_layer_outputs).
@@ -137,12 +139,47 @@ class SpeechEncoder(nn.Module):
         for block in self.net.encoders:
             self._hooks.append(block.register_forward_hook(lambda _m, _i, out: self._captured.append(out[0]) if self._capture else None))
 
+    def enable_film_conditioning(self, cond_layer: int, cond_layers: Sequence[int], extract_fn, modulate_fn) -> None:
+        """Extract a dialect embedding after block `cond_layer` and apply FiLM to blocks in `cond_layers`.
+        Registered AFTER enable_layer_capture() so self._captured already holds blocks 0..cond_layer when
+        the extraction hook fires. Never modifies third_party/chunkformer/."""
+        self.enable_layer_capture()
+        if self._film_hooks:
+            return
+        target_set = set(int(k) for k in cond_layers)
+        hook_layers = sorted(target_set | {int(cond_layer)})
+
+        for k in hook_layers:
+            def _make_hook(idx: int):
+                def _hook(_m, _i, out):
+                    xs = out[0]
+                    valid_mask = out[1]
+                    if idx == cond_layer:
+                        lens = valid_mask.reshape(valid_mask.size(0), -1).sum(-1).long()
+                        d, acc_logits = extract_fn(list(self._captured[: cond_layer + 1]), xs, lens)
+                        self._film_state = {"d": d, "accent_logits": acc_logits, "gamma_abs": [], "beta_abs": []}
+                    if idx in target_set:
+                        assert self._film_state is not None, f"FiLM hook at block {idx} ran before extraction at block {cond_layer}"
+                        xs, g_abs, b_abs = modulate_fn(xs, self._film_state["d"], valid_mask, idx)
+                        self._film_state["gamma_abs"].append(g_abs)
+                        self._film_state["beta_abs"].append(b_abs)
+                        return (xs, *out[1:])
+                    return None
+                return _hook
+
+            self._film_hooks.append(self.net.encoders[k].register_forward_hook(_make_hook(k)))
+
     def pop_layer_outputs(self) -> List[torch.Tensor]:
         outs, self._captured = self._captured, []
         return outs
 
+    def pop_film_state(self) -> Optional[Dict]:
+        st, self._film_state = self._film_state, None
+        return st
+
     def forward(self, feats: torch.Tensor, feat_lens: torch.Tensor, chunk: Optional[Sequence[int]] = None):
         self._captured = []
+        self._film_state = None
         if self.training or chunk is None:
             out, mask = self.net(feats, feat_lens)
         else:

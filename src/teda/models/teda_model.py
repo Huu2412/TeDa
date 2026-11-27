@@ -36,6 +36,7 @@ class TedaModel(nn.Module):
         lambda_qty: float = 0.0,
         align_weighting: str = "relative",
         align_layer: Optional[int] = None,
+        cond_layer: Optional[int] = None,
     ):
         super().__init__()
         self.encoder = encoder
@@ -63,10 +64,26 @@ class TedaModel(nn.Module):
         self.align_layer = align_layer              # None = final encoder output, k = output of block k
         self.align_scale = 1.0                      # 0..1 ramp, set by the trainer every step
         self.align_detached = False                 # warm-up: CIF/projection learn on detached features
+        self._is_film = accent is not None and accent.conditioning == "film"
+        self.cond_layer = cond_layer
         self._capture = accent is not None or (align is not None and align_layer is not None)
-        if self._capture:
+        if self._is_film:
+            assert cond_layer is not None, "cond_layer is required when accent.conditioning='film'"
+            encoder.enable_film_conditioning(cond_layer, accent.cond_layers, self._film_extract, self._film_modulate)
+        elif self._capture:
             encoder.enable_layer_capture()
         self._frozen = list(frozen_modules)  # plain list on purpose: these are already registered via encoder
+
+    def _film_extract(self, layer_outs, last, lens):
+        if self.training and self.accent_detached:
+            layer_outs, last = [o.detach() for o in layer_outs], last.detach()
+        return self.accent.extract(layer_outs, last, lens)
+
+    def _film_modulate(self, h, d, valid_mask, layer_idx):
+        # At eval/inference use full FiLM conditioning (1.0). During training warm-up (accent_detached),
+        # scale=0 keeps h'==h while still keeping self.film in the autograd graph for DDP.
+        scale = (0.0 if self.accent_detached else self.aux_scale) if self.training else 1.0
+        return self.accent.modulate(h, d, valid_mask, layer_idx, scale=scale)
 
     def train(self, mode: bool = True):
         super().train(mode)
@@ -82,16 +99,23 @@ class TedaModel(nn.Module):
         loss_ctc = self.ctc.loss(enc, lens, batch["tokens"], batch["token_lens"])
         out = {"loss": loss_ctc, "loss_ctc": loss_ctc.detach()}
         outs = self.encoder.pop_layer_outputs() if self._capture else None
+        film_state = self.encoder.pop_film_state() if self._is_film else None
         total = loss_ctc
         if self.accent is not None:
             labels = batch["region_ids"]
-            a_outs, last = outs, enc
-            if self.accent_detached:
-                # Warm-up: the head sees DETACHED features. It already learns to classify (its own parameters get
-                # the gradient) but sends nothing into the encoder, so CTC can leave its early "all blank" plateau
-                # undisturbed. After model.accent.start_step the features are attached and the weight ramps up.
-                a_outs, last = [o.detach() for o in outs], enc.detach()
-            logits = self.accent(a_outs, last, lens)
+            if self._is_film:
+                logits = film_state["accent_logits"]
+                if film_state["gamma_abs"]:
+                    out["film_gamma"] = torch.stack(film_state["gamma_abs"]).mean()
+                    out["film_beta"] = torch.stack(film_state["beta_abs"]).mean()
+            else:
+                a_outs, last = outs, enc
+                if self.accent_detached:
+                    # Warm-up: the head sees DETACHED features. It already learns to classify (its own parameters get
+                    # the gradient) but sends nothing into the encoder, so CTC can leave its early "all blank" plateau
+                    # undisturbed. After model.accent.start_step the features are attached and the weight ramps up.
+                    a_outs, last = [o.detach() for o in outs], enc.detach()
+                logits = self.accent(a_outs, last, lens)
             loss_acc = self.accent.loss(logits, labels)
             if self.accent_detached:
                 w = 1.0
@@ -131,9 +155,10 @@ class TedaModel(nn.Module):
         """One encoder pass for validation: CTC logits, plus the accent logits and alignment diagnostics when present."""
         enc, lens = self.encoder(feats, feat_lens, chunk=chunk)
         outs = self.encoder.pop_layer_outputs() if self._capture else None
+        film_state = self.encoder.pop_film_state() if self._is_film else None
         res = {"logits": self.ctc.logits(enc), "lens": lens}
         if self.accent is not None:
-            res["accent_logits"] = self.accent(outs, enc, lens)
+            res["accent_logits"] = film_state["accent_logits"] if self._is_film else self.accent(outs, enc, lens)
         if self.align is not None and word_targets is not None:
             res["align"] = self.align(self._align_input(enc, outs), lens, word_targets, n_words)
         return res
@@ -142,13 +167,16 @@ class TedaModel(nn.Module):
     def encode_logits(self, feats: torch.Tensor, feat_lens: torch.Tensor, chunk: Optional[Sequence[int]] = None):
         enc, lens = self.encoder(feats, feat_lens, chunk=chunk)
         self.encoder.pop_layer_outputs()  # release captured activations
+        self.encoder.pop_film_state()
         return self.ctc.logits(enc), lens
 
     @torch.no_grad()
     def encode_logits_accent(self, feats: torch.Tensor, feat_lens: torch.Tensor, chunk: Optional[Sequence[int]] = None):
         """Like encode_logits, plus the accent head's logits (B, 3). Only for evaluating the auxiliary task."""
         enc, lens = self.encoder(feats, feat_lens, chunk=chunk)
-        acc = self.accent(self.encoder.pop_layer_outputs(), enc, lens)
+        outs = self.encoder.pop_layer_outputs()
+        film_state = self.encoder.pop_film_state() if self._is_film else None
+        acc = film_state["accent_logits"] if self._is_film else self.accent(outs, enc, lens)
         return self.ctc.logits(enc), lens, acc
 
 
@@ -183,15 +211,33 @@ def build_model(cfg, vocab_size: int, blank_id: int = 0) -> Tuple[TedaModel, Dic
 
     ac = cfg.get("model", {}).get("accent") or {}
     accent = None
+    cond_layer = None
     if ac.get("enabled", False):
+        conditioning = str(ac.get("conditioning", "none"))
+        if conditioning == "film":
+            cond_layer = int(ac.get("cond_layer", encoder.num_blocks // 2 - 1))
+            if not 0 <= cond_layer < encoder.num_blocks:
+                raise ValueError(f"model.accent.cond_layer must be in [0, {encoder.num_blocks}), got {cond_layer}")
+            raw_cond_layers = ac.get("cond_layers")
+            cond_layers = [int(k) for k in raw_cond_layers] if raw_cond_layers else list(range(cond_layer, encoder.num_blocks - 1))
+            if not cond_layers or any(not cond_layer <= k < encoder.num_blocks for k in cond_layers):
+                raise ValueError(
+                    f"model.accent.cond_layers must be non-empty with indices in [{cond_layer}, {encoder.num_blocks}), got {cond_layers}"
+                )
+            acc_num_layers = cond_layer + 1
+        else:
+            cond_layers = ()
+            acc_num_layers = encoder.num_blocks
         accent = AccentHead(
-            encoder.output_size, encoder.num_blocks, num_classes=int(ac.get("num_classes", len(REGIONS))),
+            encoder.output_size, acc_num_layers, num_classes=int(ac.get("num_classes", len(REGIONS))),
             layers=str(ac.get("layers", "weighted")), pooling=str(ac.get("pooling", "att")),
             hidden=int(ac.get("hidden", 256)), dropout=float(ac.get("dropout", 0.1)),
             label_smoothing=float(ac.get("label_smoothing", 0.1)),
+            conditioning=conditioning, cond_layers=cond_layers,
         )
-        log.info("accent head: layers=%s pooling=%s weighting=%s lambda=%.3f start_step=%s ramp_steps=%s", accent.layers,
-                 accent.pooling, ac.get("weighting", "relative"), float(ac.get("lambda", 0.1)), ac.get("start_step", 0),
+        film_str = f" conditioning=film(extract=0..{cond_layer}, mod={list(accent.cond_layers)})" if conditioning == "film" else ""
+        log.info("accent head: layers=%s pooling=%s%s weighting=%s lambda=%.3f start_step=%s ramp_steps=%s", accent.layers,
+                 accent.pooling, film_str, ac.get("weighting", "relative"), float(ac.get("lambda", 0.1)), ac.get("start_step", 0),
                  ac.get("ramp_steps", 0))
 
     al_cfg = cfg.get("model", {}).get("align") or {}
@@ -213,7 +259,8 @@ def build_model(cfg, vocab_size: int, blank_id: int = 0) -> Tuple[TedaModel, Dic
                       weighting=str(ac.get("weighting", "relative")), align=align,
                       lambda_align=float(al_cfg.get("lambda_align", 0.1)), lambda_qty=float(al_cfg.get("lambda_qty", 0.05)),
                       align_weighting=str(al_cfg.get("weighting", "relative")),
-                      align_layer=layer if align is not None else None)
+                      align_layer=layer if align is not None else None,
+                      cond_layer=cond_layer)
     rep = freeze_report(model, net)
     log.info("parameters (trainable / frozen):\n%s", format_freeze_report(rep))
     return model, rep

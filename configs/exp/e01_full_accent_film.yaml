@@ -1,0 +1,19 @@
+# E01-FiLM: E00 full fine-tune (e00_full_ft) + Multi-layer FiLM Dialect Conditioning.
+# Extracts a 256-d dialect vector from blocks 0..5 (weighted mix + attentive pooling, supervised by 3-region CE)
+# and modulates the outputs of blocks 5..10 via zero-initialized residual FiLM: h' = h * (1 + gamma) + beta.
+# Still 100% audio-only at inference (no region label needed).
+exp_name: e01_full_accent_film
+encoder:
+  freeze_embed: false
+  freeze_layers: []
+  freeze_after_norm: false
+model:
+  accent:
+    enabled: true
+    conditioning: film
+    cond_layer: 5
+    cond_layers: [5, 6, 7, 8, 9, 10]
+    label_smoothing: 0.1
+    start_step: 700
+    ramp_steps: 500
+    grad_probe_block: 5
