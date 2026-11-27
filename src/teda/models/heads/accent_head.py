@@ -35,6 +35,8 @@ class AccentHead(nn.Module):
         attn_dim: int = 128,
         conditioning: str = "none",
         cond_layers: Sequence[int] = (),
+        film_input: str = "probs",
+        film_max_scale: float = 0.2,
     ):
         super().__init__()
         if layers not in ("weighted", "last"):
@@ -43,10 +45,16 @@ class AccentHead(nn.Module):
             raise ValueError(f"accent.pooling must be 'att' or 'asp', got {pooling!r}")
         if conditioning not in ("none", "film"):
             raise ValueError(f"accent.conditioning must be 'none' or 'film', got {conditioning!r}")
+        if film_input not in ("probs", "hidden"):
+            raise ValueError(f"accent.film_input must be 'probs' or 'hidden', got {film_input!r}")
+        if film_max_scale < 0.0:
+            raise ValueError(f"accent.film_max_scale must be >= 0, got {film_max_scale!r}")
         self.layers, self.pooling, self.num_layers = layers, pooling, num_layers
         self.label_smoothing = float(label_smoothing)
         self.conditioning = conditioning
         self.cond_layers = tuple(int(i) for i in cond_layers) if conditioning == "film" else ()
+        self.film_input = film_input
+        self.film_max_scale = float(film_max_scale)
         if layers == "weighted":
             self.layer_logits = nn.Parameter(torch.zeros(num_layers))  # softmax(0,...,0) = uniform
         self.att = nn.Sequential(nn.Linear(dim, attn_dim), nn.Tanh(), nn.Linear(attn_dim, 1))
@@ -58,11 +66,14 @@ class AccentHead(nn.Module):
         if conditioning == "film":
             if not self.cond_layers:
                 raise ValueError("accent.cond_layers must be non-empty when accent.conditioning='film'")
+            in_dim = num_classes if film_input == "probs" else hidden
+            use_bias = film_input != "probs"  # probs sum to 1, so a bias is redundant with the per-region columns
             self.film = nn.ModuleDict()
             for k in self.cond_layers:
-                lin = nn.Linear(hidden, 2 * dim)
+                lin = nn.Linear(in_dim, 2 * dim, bias=use_bias)
                 nn.init.zeros_(lin.weight)
-                nn.init.zeros_(lin.bias)  # zero-init: at step 0, h' = h * (1 + 0) + 0 = h (preserves pretrained encoder)
+                if lin.bias is not None:
+                    nn.init.zeros_(lin.bias)  # zero-init: at step 0, h' = h * (1 + 0) + 0 = h
                 self.film[str(k)] = lin
         self.register_buffer("class_weight", torch.ones(num_classes))
 
@@ -90,7 +101,8 @@ class AccentHead(nn.Module):
         return sum(w[i] * F.layer_norm(h.float(), h.shape[-1:]) for i, h in enumerate(layer_outs))
 
     def extract(self, layer_outs: List[torch.Tensor], last: torch.Tensor, lens: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Return (dialect_emb (B, hidden), logits (B, C)) from captured block outputs."""
+        """Return (cond_vec, logits (B, C)) from captured block outputs.
+        cond_vec is softmax(logits) (B, C) when film_input='probs', or the hidden bottleneck (B, hidden) when 'hidden'."""
         x = self._mix(layer_outs, last)                                        # (B,T',D) fp32
         valid = torch.arange(x.size(1), device=x.device)[None, :] < lens[:, None]
         score = self.att(x).squeeze(-1).masked_fill(~valid, float("-inf"))
@@ -99,21 +111,27 @@ class AccentHead(nn.Module):
         if self.pooling == "asp":
             std = ((a * (x - mean[:, None, :]) ** 2).sum(1)).clamp_min(1e-5).sqrt()
             mean = torch.cat([mean, std], dim=-1)
-        d = self.mlp[:-1](mean)                                               # (B, hidden) dialect bottleneck
-        return d, self.mlp[-1](d)
+        d = self.mlp[:-1](mean)                                               # (B, hidden)
+        logits = self.mlp[-1](d)                                              # (B, num_classes)
+        cond_vec = torch.softmax(logits.float(), dim=-1) if self.film_input == "probs" else d
+        return cond_vec, logits
 
     def forward(self, layer_outs: List[torch.Tensor], last: torch.Tensor, lens: torch.Tensor) -> torch.Tensor:
         """layer_outs: L x (B,T',D); last: final captured output (B,T',D); lens: valid frames (B,). -> logits (B,C)."""
         return self.extract(layer_outs, last, lens)[1]
 
     def modulate(
-        self, h: torch.Tensor, d: torch.Tensor, valid_mask: torch.Tensor, layer_idx: int, scale: float = 1.0
+        self, h: torch.Tensor, cond_vec: torch.Tensor, valid_mask: torch.Tensor, layer_idx: int, scale: float = 1.0
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Residual FiLM: h' = h * (1 + scale * gamma) + scale * beta on valid frames; padded frames stay untouched.
+        When film_max_scale > 0, gamma and beta are bounded to [-film_max_scale, +film_max_scale] via tanh.
         Returns (h_cond, mean |scale * gamma|, mean |scale * beta|).
         """
         assert self.film is not None, "modulate() called on AccentHead with conditioning='none'"
-        gamma, beta = self.film[str(layer_idx)](d.float()).chunk(2, dim=-1)    # each (B, D)
+        raw = self.film[str(layer_idx)](cond_vec.float())                      # (B, 2*D)
+        if self.film_max_scale > 0.0:
+            raw = self.film_max_scale * torch.tanh(raw)
+        gamma, beta = raw.chunk(2, dim=-1)                                     # each (B, D)
         s = float(scale)
         g, b = (s * gamma).unsqueeze(1), (s * beta).unsqueeze(1)               # (B, 1, D)
         h_f = h.float()

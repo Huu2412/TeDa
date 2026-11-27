@@ -234,8 +234,14 @@ def build_model(cfg, vocab_size: int, blank_id: int = 0) -> Tuple[TedaModel, Dic
             hidden=int(ac.get("hidden", 256)), dropout=float(ac.get("dropout", 0.1)),
             label_smoothing=float(ac.get("label_smoothing", 0.1)),
             conditioning=conditioning, cond_layers=cond_layers,
+            film_input=str(ac.get("film_input", "probs")),
+            film_max_scale=float(ac.get("film_max_scale", 0.2)),
         )
-        film_str = f" conditioning=film(extract=0..{cond_layer}, mod={list(accent.cond_layers)})" if conditioning == "film" else ""
+        film_str = (
+            f" conditioning=film(extract=0..{cond_layer}, mod={list(accent.cond_layers)}, "
+            f"in={accent.film_input}, max={accent.film_max_scale})"
+            if conditioning == "film" else ""
+        )
         log.info("accent head: layers=%s pooling=%s%s weighting=%s lambda=%.3f start_step=%s ramp_steps=%s", accent.layers,
                  accent.pooling, film_str, ac.get("weighting", "relative"), float(ac.get("lambda", 0.1)), ac.get("start_step", 0),
                  ac.get("ramp_steps", 0))

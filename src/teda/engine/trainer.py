@@ -71,11 +71,11 @@ def make_lr_lambda(warmup: int, total: int, min_ratio: float):
 
 
 class Trainer:
-    def __init__(self, cfg, model, train_ds, valid_ds, tokenizer, ctx: D.DistContext, out_dir: str | Path):
+    def __init__(self, cfg, model, train_ds, valid_ds, tokenizer, ctx: D.DistContext, out_dir: str | Path, test_ds=None):
         self.cfg, self.tc, self.ctx = cfg, cfg.train, ctx
         self.out = Path(out_dir)
         self.out.mkdir(parents=True, exist_ok=True)
-        self.tok, self.valid_ds = tokenizer, valid_ds
+        self.tok, self.valid_ds, self.test_ds = tokenizer, valid_ds, test_ds
         self.raw = model.to(ctx.device)
         self.use_amp = str(self.tc.get("amp", "fp16")) == "fp16" and ctx.device.type == "cuda"
         self.scaler = torch.amp.GradScaler("cuda", enabled=self.use_amp)
@@ -365,52 +365,57 @@ class Trainer:
         return result
 
     # -------------------------------------------------------------------- validation
-    def validate(self) -> Dict:
+    def _eval_and_log(self, dataset, split_label: str, kind: str, log_layer_weights: bool = False) -> Dict:
         ec = self.cfg.get("eval", {})
         pad_multiple = int(ec.get("pad_multiple", self.pad_multiple))
         _collate = (lambda b: collate(b, pad_multiple)) if pad_multiple > 1 else collate
         summary, recs = evaluate(
-            self.raw, self.valid_ds, self.tok, self.ctx, int(ec.get("batch_frames", 20000)),
+            self.raw, dataset, self.tok, self.ctx, int(ec.get("batch_frames", 20000)),
             amp=self.use_amp, chunk=ec.get("chunk"), num_workers=int(self.tc.get("num_workers", 0)),
             pin_memory=bool(ec.get("pin_memory", False)),
             n_boot=0 if not ec.get("bootstrap_in_training", False) else 1000,
             collate_fn=_collate,
         )
-        if self.ctx.is_main and recs:
-            for s in recs[:2]:
-                log.info("VALID sample [%s] REF: %r | HYP: %r", s["utt_id"], s["ref"], s["hyp"])
         # Free the per-utterance record list immediately; it can be several hundred MB on the full
-        # valid set and Python's GC would otherwise keep it alive until the next GC cycle.
+        # valid/test set and Python's GC would otherwise keep it alive until the next GC cycle.
         del recs
         wer = summary["wer"]
         reg = " ".join(f"{k}={v['wer']:.4f}" for k, v in summary["by_region"].items())
         host_gib = _host_ram_gib()
-        log.info("VALID epoch %d step %d | WER %.4f CER %.4f | host %.1f GiB | %s",
-                 self.epoch, self.step, wer, summary["cer"], host_gib, reg)
+        log.info("%s epoch %d step %d | WER %.4f CER %.4f | host %.1f GiB | %s",
+                 split_label, self.epoch, self.step, wer, summary["cer"], host_gib, reg)
         acc_fields = {}
         if "align" in summary:
             sa = summary["align"]
-            log.info("VALID align | cos %.4f top1 %.4f | qty err %.4f | %d words in %d utts", sa["cos"], sa["top1"],
+            log.info("%s align | cos %.4f top1 %.4f | qty err %.4f | %d words in %d utts", split_label, sa["cos"], sa["top1"],
                      sa["qty_err"], sa["n_words"], sa["n_utts"])
             acc_fields.update(align_cos=sa["cos"], align_top1=sa["top1"], align_qty_err=sa["qty_err"])
         if "accent" in summary:
             ac = summary["accent"]
-            log.info("VALID accent | acc %.4f macro-F1 %.4f | recall %s", ac["accuracy"], ac["macro_f1"],
+            log.info("%s accent | acc %.4f macro-F1 %.4f | recall %s", split_label, ac["accuracy"], ac["macro_f1"],
                      " ".join(f"{k}={v:.3f}" for k, v in ac["recall"].items()))
             acc_fields.update({"accent_acc": ac["accuracy"], "accent_macro_f1": ac["macro_f1"]})
-            w = self.raw.accent.layer_weights()
-            if w is not None:
-                log.info("accent layer weights (blocks 0..%d): %s", len(w) - 1, " ".join(f"{x:.3f}" for x in w.tolist()))
-                acc_fields["accent_layer_weights"] = [round(x, 4) for x in w.tolist()]
-        self.metrics.write(kind="valid", step=self.step, epoch=self.epoch, wer=wer, cer=summary["cer"],
+            if log_layer_weights:
+                w = self.raw.accent.layer_weights()
+                if w is not None:
+                    log.info("accent layer weights (blocks 0..%d): %s", len(w) - 1, " ".join(f"{x:.3f}" for x in w.tolist()))
+                    acc_fields["accent_layer_weights"] = [round(x, 4) for x in w.tolist()]
+        self.metrics.write(kind=kind, step=self.step, epoch=self.epoch, wer=wer, cer=summary["cer"],
                            by_region={k: v["wer"] for k, v in summary["by_region"].items()},
                            host_gib=host_gib, **acc_fields)
+        return summary
+
+    def validate(self) -> Dict:
+        summary = self._eval_and_log(self.valid_ds, "VALID", "valid", log_layer_weights=True)
+        wer = summary["wer"]
         if wer < self.best_wer:
             self.best_wer, self.best_step = wer, self.step
             if self.ctx.is_main:
                 atomic_save({"model": self.raw.state_dict(), "step": self.step, "epoch": self.epoch, "valid_wer": wer,
                              "cfg": to_plain(self.cfg)}, self.out / "best.pt")
             log.info("new best valid WER %.4f (saved best.pt)", wer)
+        if self.test_ds is not None:
+            self._eval_and_log(self.test_ds, "TEST", "test", log_layer_weights=False)
         self.raw.train()
         import gc
         gc.collect()

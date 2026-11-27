@@ -86,6 +86,12 @@ def main() -> None:
     train_ds = VimdDataset(split="train", train=True, max_dur=cfg.train.get("max_dur"),
                            drop_infeasible_ctc=bool(cfg.train.get("drop_infeasible_ctc", True)), **common)
     valid_ds = VimdDataset(split="valid", train=False, **common)
+    test_ds = None
+    if "test" in (cfg.data.get("splits") or []):
+        try:
+            test_ds = VimdDataset(split="test", train=False, **common)
+        except ValueError:
+            test_ds = None
     model, _ = build_model(cfg, tok.vocab_size)
     log.info("world_size=%d device=%s exp=%s out=%s", ctx.world_size, ctx.device, cfg.exp_name, out)
     if model.accent is not None and str(cfg.model.accent.get("class_weights", "balanced")) == "balanced":
@@ -94,7 +100,7 @@ def main() -> None:
         log.info("accent class counts (train) %s -> loss weights %s", dict(zip(REGIONS, counts)),
                  [round(x, 3) for x in model.accent.class_weight.tolist()])
 
-    Trainer(cfg, model, train_ds, valid_ds, tok, ctx, out).fit()
+    Trainer(cfg, model, train_ds, valid_ds, tok, ctx, out, test_ds=test_ds).fit()
     D.cleanup()
 
 

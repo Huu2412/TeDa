@@ -314,13 +314,19 @@ def test_film_gradients_flow_from_ctc_and_accent_and_warmup_blocks_leak():
     out["_graph_ctc"].backward()
     for k, lin in model.accent.film.items():
         assert lin.weight.grad is not None and float(lin.weight.grad.abs().sum()) > 0, f"FiLM layer {k} got no CTC grad"
-        assert lin.bias.grad is not None and float(lin.bias.grad.abs().sum()) > 0
-    # After 1 optimizer step, film weights move away from 0 and film_gamma / film_beta become > 0
+        assert lin.in_features == 3 and lin.bias is None  # default film_input='probs' -> 3-region table, no bias
+    # After 1 optimizer step, film weights move away from 0 and film_gamma / film_beta stay bounded by film_max_scale
     opt = torch.optim.AdamW(model.accent.parameters(), lr=1e-2)
     opt.step()
     opt.zero_grad()
     out2 = model(b)
-    assert float(out2["film_gamma"]) > 0.0 and float(out2["film_beta"]) > 0.0
+    assert 0.0 < float(out2["film_gamma"]) <= 0.2 and 0.0 < float(out2["film_beta"]) <= 0.2
+
+    # Even with huge weights, tanh bound keeps |gamma|, |beta| <= film_max_scale
+    for lin in model.accent.film.values():
+        torch.nn.init.constant_(lin.weight, 100.0)
+    out3 = model(b)
+    assert float(out3["film_gamma"]) <= 0.2001 and float(out3["film_beta"]) <= 0.2001
 
 
 def test_film_padding_invariance_and_audio_only_inference():
@@ -329,7 +335,8 @@ def test_film_padding_invariance_and_audio_only_inference():
     # Give FiLM non-zero weights so modulation is active
     for lin in model.accent.film.values():
         torch.nn.init.normal_(lin.weight, std=0.1)
-        torch.nn.init.normal_(lin.bias, std=0.1)
+        if lin.bias is not None:
+            torch.nn.init.normal_(lin.bias, std=0.1)
     model.eval()
     b = _batch(B=2, T=480)
     # Audio-only inference (no region_ids passed)
