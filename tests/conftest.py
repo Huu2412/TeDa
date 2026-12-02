@@ -26,6 +26,7 @@ def tiny_cfg(**train_overrides):
     cfg = load_yaml(ROOT / "configs" / "base.yaml")
     cfg = deep_merge(cfg, {
         "encoder": {"encoder_conf": TINY_ENCODER, "input_dim": 80, "overrides": {}, "freeze_embed": True, "freeze_layers": [0]},
+        "model": {"align": {"layer": "last"}},
         "train": {"epochs": 2, "max_frames_per_batch": 1200, "accum_grad": 1, "num_workers": 0, "warmup_steps": 2,
                   "log_every": 1, "save_every_steps": 1000, "max_hours": None, "lr_encoder": 1e-3, "lr_head": 1e-2,
                   **train_overrides},

@@ -126,6 +126,14 @@ class Trainer:
         self.al_ramp = int(al.get("ramp_steps", 0))         # then its loss weight grows 0 -> 1 over this many steps
         self.probe_every = int(ac.get("grad_probe_every", 0))
         self.probe_block = int(ac.get("grad_probe_block", -1))
+        self.al_probe_every = int(al.get("grad_probe_every", 0))
+        raw_al_block = al.get("grad_probe_block")
+        if raw_al_block is not None:
+            self.al_probe_block = int(raw_al_block)
+        elif self.raw.align_layer is not None:
+            self.al_probe_block = int(self.raw.align_layer)
+        else:
+            self.al_probe_block = -1
         self.micro_per_epoch = len(self.sampler)
         self.steps_per_epoch = math.ceil(self.micro_per_epoch / self.accum)
         self.total_steps = self.steps_per_epoch * int(self.tc.epochs)
@@ -134,6 +142,9 @@ class Trainer:
                  self.total_steps, round(len(train_ds) / self.steps_per_epoch))
 
         self.opt = self._build_optimizer()
+        # Split grad-clip groups so large gradients inside auxiliary heads (accent/align) never throttle encoder + CTC.
+        self._main_params = [p for n, p in self.raw.named_parameters() if p.requires_grad and n.startswith(("encoder.", "ctc."))]
+        self._aux_params = [p for n, p in self.raw.named_parameters() if p.requires_grad and not n.startswith(("encoder.", "ctc."))]
         self.sched = torch.optim.lr_scheduler.LambdaLR(
             self.opt, make_lr_lambda(int(self.tc.warmup_steps), self.total_steps, float(self.tc.get("min_lr_ratio", 0.05))))
         self.metrics = MetricsWriter(self.out / "metrics.jsonl", enabled=ctx.is_main)
@@ -191,23 +202,27 @@ class Trainer:
                  path, self.epoch, self.micro_in_epoch, self.step, self.best_wer)
 
     # ------------------------------------------------------------------------- loop
-    def _grad_probe(self, out: Dict) -> Optional[Dict]:
-        """How large is the accent gradient next to CTC's on ONE encoder block? Uses autograd.grad on the graph of
+    def _grad_probe(self, graph_ctc: torch.Tensor, graph_aux: torch.Tensor, block_idx: int, aux_key: str) -> Optional[Dict]:
+        """How large is an auxiliary gradient next to CTC's on ONE encoder block? Uses autograd.grad on the graph of
         this micro-batch (nothing is accumulated, no DDP communication, rank 0 only). Under fp16 both losses are
         multiplied by the GradScaler scale first so small gradients do not underflow."""
-        params = [p for p in self.raw.encoder.net.encoders[self.probe_block].parameters() if p.requires_grad]
+        params = [p for p in self.raw.encoder.net.encoders[block_idx].parameters() if p.requires_grad]
         if not params:
             return None
         scale = float(self.scaler.get_scale()) if self.use_amp else 1.0
-        g_ctc = torch.autograd.grad(out["_graph_ctc"] * scale, params, retain_graph=True, allow_unused=True)
-        g_acc = torch.autograd.grad(out["_graph_acc"] * scale, params, retain_graph=True, allow_unused=True)
+        g_ctc = torch.autograd.grad(graph_ctc * scale, params, retain_graph=True, allow_unused=True)
+        g_aux = torch.autograd.grad(graph_aux * scale, params, retain_graph=True, allow_unused=True)
         vec = lambda gs: torch.cat([(g if g is not None else torch.zeros_like(p)).float().flatten() for g, p in zip(gs, params)]) / scale
-        a, b = vec(g_ctc), vec(g_acc)
+        a, b = vec(g_ctc), vec(g_aux)
         na, nb = float(a.norm()), float(b.norm())
         if not (math.isfinite(na) and math.isfinite(nb)):
             return None  # fp16 overflow in this probe; the next one will do
-        return {"grad_ctc": na, "grad_acc": nb, "acc_share": nb / max(na + nb, 1e-12),
-                "cos": float(torch.dot(a, b) / max(na * nb, 1e-12))}
+        return {
+            "grad_ctc": na,
+            f"grad_{aux_key}": nb,
+            f"{aux_key}_share": nb / max(na + nb, 1e-12),
+            "cos": float(torch.dot(a, b) / max(na * nb, 1e-12)),
+        }
 
     def _time_exceeded(self, t0: float) -> bool:
         limit = self.tc.get("max_hours")
@@ -262,12 +277,20 @@ class Trainer:
                         nonfinite += 1
                     if (self.ctx.is_main and self.probe_every and "_graph_acc" in out and accum_n == 1
                             and (self.step + 1) % self.probe_every == 0):
-                        pr = self._grad_probe(out)
+                        pr = self._grad_probe(out["_graph_ctc"], out["_graph_acc"], self.probe_block, "acc")
                         if pr:
                             log.info("grad probe step %d (block %d): |g_ctc| %.3g |g_acc| %.3g -> accent share %.1f%% | cos(g_ctc,g_acc) %+.2f",
                                      self.step + 1, self.probe_block % len(self.raw.encoder.net.encoders), pr["grad_ctc"],
                                      pr["grad_acc"], 100 * pr["acc_share"], pr["cos"])
                             self.metrics.write(kind="grad_probe", step=self.step + 1, **pr)
+                    if (self.ctx.is_main and self.al_probe_every and "_graph_align" in out and accum_n == 1
+                            and (self.step + 1) % self.al_probe_every == 0):
+                        pr = self._grad_probe(out["_graph_ctc"], out["_graph_align"], self.al_probe_block, "align")
+                        if pr:
+                            blk = self.al_probe_block % len(self.raw.encoder.net.encoders)
+                            log.info("grad probe align step %d (block %d): |g_ctc| %.3g |g_align| %.3g -> align share %.1f%% | cos(g_ctc,g_align) %+.2f",
+                                     self.step + 1, blk, pr["grad_ctc"], pr["grad_align"], 100 * pr["align_share"], pr["cos"])
+                            self.metrics.write(kind="grad_probe_align", step=self.step + 1, block=blk, **pr)
                     self.scaler.scale(loss / self.accum).backward()
                 win_loss += float(out["loss_ctc"])
                 if "loss_accent" in out:
@@ -288,7 +311,10 @@ class Trainer:
                     continue
 
                 self.scaler.unscale_(self.opt)
-                gn = torch.nn.utils.clip_grad_norm_([p for g in self.opt.param_groups for p in g["params"]], float(self.tc.grad_clip))
+                grad_clip = float(self.tc.grad_clip)
+                gn = torch.nn.utils.clip_grad_norm_(self._main_params, grad_clip) if self._main_params else torch.tensor(0.0)
+                if self._aux_params:
+                    torch.nn.utils.clip_grad_norm_(self._aux_params, grad_clip)
                 self.scaler.step(self.opt)
                 self.scaler.update()
                 self.sched.step()

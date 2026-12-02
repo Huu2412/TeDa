@@ -320,3 +320,39 @@ def test_trainer_with_accent_and_controls_runs(tiny_dataset, tmp_path):
         tr, _ = make_trainer(tiny_dataset, tmp_path / f"run_{mode}", accent=True, align_cache=cache,
                              align={"target_mode": mode}, epochs=1)
         assert tr.fit()["status"] == "done"
+
+
+def test_base_config_align_defaults_and_split_grad_clip(tiny_dataset, tmp_path):
+    from conftest import ROOT
+    from teda.utils.config import load_config
+
+    base = load_config(ROOT / "configs" / "base.yaml", "e02_full_align")
+    assert base.model.align.layer == 9 and base.model.align.start_step == 700
+
+    cache = _build_cache(tiny_dataset, tmp_path / "cache")
+    tr, model = make_trainer(tiny_dataset, tmp_path / "run_clip", accent=True, align_cache=cache, epochs=1)
+    main_ids = {id(p) for p in tr._main_params}
+    aux_ids = {id(p) for p in tr._aux_params}
+    opt_ids = {id(p) for g in tr.opt.param_groups for p in g["params"]}
+    assert main_ids.isdisjoint(aux_ids) and (main_ids | aux_ids) == opt_ids
+    assert all(id(p) in aux_ids for p in model.align.parameters() if p.requires_grad)
+    assert all(id(p) in aux_ids for p in model.accent.parameters() if p.requires_grad)
+    assert all(id(p) in main_ids for p in model.ctc.parameters() if p.requires_grad)
+
+
+def test_align_grad_probe_logs_at_align_layer_and_respects_warmup(tiny_dataset, tmp_path):
+    cache = _build_cache(tiny_dataset, tmp_path / "cache")
+    out = tmp_path / "run_probe"
+    tr, _ = make_trainer(
+        tiny_dataset, out, accent=True, align_cache=cache,
+        align={"layer": 1, "start_step": 1, "ramp_steps": 1, "grad_probe_every": 1, "grad_probe_block": None},
+        epochs=2,
+    )
+    assert tr.al_probe_block == 1
+    assert tr.fit()["status"] == "done"
+    rows = [json.loads(line) for line in open(out / "metrics.jsonl", encoding="utf-8")]
+    probes = {r["step"]: r for r in rows if r["kind"] == "grad_probe_align"}
+    assert len(probes) >= 2
+    assert probes[1]["block"] == 1 and probes[1]["grad_align"] == 0.0 and probes[1]["align_share"] == 0.0
+    later = [r for s, r in probes.items() if s >= 2]
+    assert later and all(r["block"] == 1 and r["grad_align"] > 0 and r["grad_ctc"] > 0 and -1.01 <= r["cos"] <= 1.01 for r in later)

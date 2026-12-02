@@ -147,6 +147,7 @@ class TedaModel(nn.Module):
             out["loss_align_term"] = a_term.detach()
             for k in ("align_cos", "align_top1", "qty_err", "sum_alpha"):
                 out[k] = al[k]
+            out["_graph_ctc"], out["_graph_align"] = loss_ctc, a_term   # for the optional gradient probe (trainer)
         out["loss"] = total
         return out
 

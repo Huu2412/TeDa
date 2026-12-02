@@ -77,7 +77,7 @@ model:
   # the encoder + CTC head exactly like E00. Needs data.align_cache.
   align:
     enabled: false
-    layer: last                     # encoder output that is aligned: last | a block index 0..11
+    layer: 9                        # encoder output that is aligned: last | a block index 0..11 (9 leaves blocks 10..11 free for spiky CTC)
     text_dim: 768                   # PhoBERT-base hidden size
     kernel: 3                       # conv width of the CIF weight predictor
     proj_hidden: 1024
@@ -87,9 +87,12 @@ model:
     weighting: relative             # relative: term = lambda x CTC (the cosine loss is O(1), CTC is a sum of tens-hundreds)
     lambda_align: 0.1               # share of the CTC term taken by the alignment loss (1 - cosine, token mean)
     lambda_qty: 0.05                # share for the count loss |sum(alpha) - N| / N, which teaches CIF to fire N times
-    start_step: 100                # before this step the aligner trains on DETACHED features (encoder untouched); only
-                                    # the CIF/projection learn, so CTC leaves its early plateau undisturbed
+    start_step: 700                 # before this step the aligner trains on DETACHED features (encoder untouched); wait
+                                    # until CTC leaves its early all-blank plateau before attaching align gradients
     ramp_steps: 500                 # then both weights grow linearly from 0 over this many optimizer steps
+    grad_probe_every: 200           # every N steps (rank 0) log the align gradient's share next to CTC's on one
+                                    # encoder block, and their cosine; 0 = off
+    grad_probe_block: null          # which block to probe (null = align_layer if set, else -1 / last)
 
 train:
   seed: 1234
